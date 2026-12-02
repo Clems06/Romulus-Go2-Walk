@@ -1,0 +1,15 @@
+# The physical robot over Ethernet: ./run.sh finds the interface, or give it as
+# ./run.sh <interface>.
+#
+# The limits are deliberately slow starting points, not validated values: only raise them after
+# the same speeds have been tested in simulation.
+backend: unitree
+robot: go2
+domain_id: 0
+interface: SET_WITH_--interface
+control_rate_hz: 50
+limits: {max_vx: 0.3, max_vy: 0.2, max_wz: 0.4}
+# The walking policy: the teacher v7 at iteration 21,600. The program refuses any other file.
+walking:
+  policy: policy/go2_teacher_v7_21600.onnx
+  sha256: 8b890ed075c65b6d393863b1b98866894a7a079578423b4b26acfcc663d39080

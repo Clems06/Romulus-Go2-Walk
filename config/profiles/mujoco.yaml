@@ -1,0 +1,7 @@
+# unitree_mujoco on this machine, for ./run.sh --sim. The policy and speed limits are real.yaml's.
+backend: unitree
+robot: go2
+domain_id: 1
+interface: lo
+control_rate_hz: 50
+limits: {max_vx: 1.0, max_vy: 0.5, max_wz: 1.0}

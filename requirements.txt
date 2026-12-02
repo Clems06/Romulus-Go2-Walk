@@ -1,0 +1,7 @@
+# The versions this was tested with, on Python 3.10.
+numpy==2.2.6
+scipy==1.15.3
+onnxruntime==1.23.2
+PyYAML==6.0.3
+cyclonedds==0.10.2
+# Unitree's SDK is installed by run.sh, from a clone at a pinned commit.
