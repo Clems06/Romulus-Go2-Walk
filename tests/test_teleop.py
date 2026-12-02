@@ -7,13 +7,17 @@ import pytest
 from numpy.testing import assert_allclose
 
 from romulus.config import Limits
-from romulus.control.teleop import (
+from romulus.control.lie_down import (
     DAMPING_KD,
     FOLDED,
-    JOINT_LOWER,
-    JOINT_UPPER,
     LIE_DOWN_S,
     LIE_DOWN_SETTLE_S,
+    STAND_KP,
+    TO_STAND_S,
+)
+from romulus.control.teleop import (
+    JOINT_LOWER,
+    JOINT_UPPER,
     STAND_UP_S,
     BatterySettings,
     Mode,
@@ -240,18 +244,31 @@ def test_perception_holds_the_robot_still_and_blocks_walking():
     assert driver.controller.holding == reason[0]
 
 
-def test_lies_down_then_damps():
+def test_lies_down_from_walking_through_the_standing_pose_then_damps():
     driver = Driver()
     driver.walk()
-    driver.press("L2", "Down", state=reading(STAND))
+    stepping = STAND.copy()
+    stepping[1] += 0.4  # a leg in the air
+    driver.press("L2", "Down", state=reading(stepping))
     assert driver.mode is Mode.LIE_DOWN
-    targets = driver.run(LIE_DOWN_S - 0.05, state=reading(STAND))
-    assert_allclose(targets.q, FOLDED, atol=0.05)
+    standing = driver.run(TO_STAND_S - 2 * DT, state=reading(stepping))
+    assert_allclose(standing.q, STAND, atol=0.02)
+    assert_allclose(standing.kp, STAND_KP)
+    folded = driver.run(LIE_DOWN_S, state=reading(STAND))
+    assert_allclose(folded.q, FOLDED, atol=0.02)
     driver.run(LIE_DOWN_SETTLE_S + 0.1, state=reading(FOLDED))
     assert driver.mode is Mode.PASSIVE
 
 
-# Faults: all end in damping
+def test_lies_down_from_standing_straight_to_folded():
+    driver = Driver()
+    driver.stand_up()
+    driver.press("L2", "Down", state=reading(STAND))
+    targets = driver.run(LIE_DOWN_S - 2 * DT, state=reading(STAND))
+    assert_allclose(targets.q, FOLDED, atol=0.02)
+
+
+# Faults: a fall and L2 + B damp; anything else lies the robot down
 
 
 @pytest.mark.parametrize("start", ["stand", "walk"])
@@ -269,13 +286,41 @@ def test_l2_b_wins_over_standing_up():
     assert driver.mode is Mode.PASSIVE
 
 
-def test_stale_or_missing_state_damps():
+def lies_down(driver, state):
+    """Whether the robot lies down within a policy step: stiff to FOLDED, then damping."""
+    for _ in range(round(0.02 / DT) + 1):
+        targets = driver.run(DT, state=state)
+        if driver.mode is Mode.LIE_DOWN:
+            break
+    if driver.mode is not Mode.LIE_DOWN or not np.all(targets.kp > 0):
+        return False
+    folded = driver.run(TO_STAND_S + LIE_DOWN_S, state=state)
+    if not np.allclose(folded.q, FOLDED, atol=0.02):
+        return False
+    driver.run(LIE_DOWN_SETTLE_S + 0.1, state=state)
+    return driver.mode is Mode.PASSIVE
+
+
+def test_stale_state_lies_down_blind():
     driver = Driver()
     driver.walk()
-    driver.run(DT, state=reading(STAND, age=0.2))
-    assert driver.mode is Mode.PASSIVE
+    assert lies_down(driver, reading(STAND, age=0.2))
+
+
+def test_missing_state_lies_down_blind():
+    driver = Driver()
     driver.stand_up()
     targets = driver.controller.update(driver.now, None, Remote())
+    assert driver.mode is Mode.LIE_DOWN
+    assert np.all(targets.kp > 0)
+    driver.now += LIE_DOWN_S
+    targets = driver.controller.update(driver.now, None, Remote())
+    assert_allclose(targets.q, FOLDED)
+
+
+def test_stale_state_while_lying_damps_as_before():
+    driver = Driver()
+    targets = driver.controller.update(0.0, None, Remote())
     assert driver.mode is Mode.PASSIVE
     assert_allclose(targets.kp, 0.0)
 
@@ -289,26 +334,24 @@ def test_falling_over_damps():
     assert driver.mode is Mode.PASSIVE
 
 
-def test_a_joint_too_fast_damps():
+def test_a_joint_too_fast_lies_down():
     driver = Driver()
     driver.walk()
     dq = np.zeros(12)
     dq[2] = 20.0  # a calf, limited to 15.7 rad/s
     driver.run(DT, state=reading(STAND, dq=dq))
-    assert driver.mode is Mode.PASSIVE
+    assert driver.mode is Mode.LIE_DOWN
 
 
 @pytest.mark.parametrize("output", [np.full(12, np.nan), np.zeros(5)])
-def test_a_bad_policy_output_damps(output):
+def test_a_bad_policy_output_lies_down(output):
     driver = Driver()
     driver.walk()
     driver.walker.output = output
-    targets = driver.run(0.05, state=reading(STAND))
-    assert driver.mode is Mode.PASSIVE
-    assert_allclose(targets.kp, 0.0)
+    assert lies_down(driver, reading(STAND))
 
 
-def test_a_failing_walker_damps():
+def test_a_failing_walker_lies_down():
     driver = Driver()
     driver.walk()
 
@@ -316,8 +359,7 @@ def test_a_failing_walker_damps():
         raise RuntimeError("onnx")
 
     driver.walker.step = fail
-    driver.run(0.05, state=reading(STAND))
-    assert driver.mode is Mode.PASSIVE
+    assert lies_down(driver, reading(STAND))
 
 
 def test_low_battery_lies_down():

@@ -10,11 +10,15 @@ Both profiles run the same policy file, at the same speed limits: those of
 config/profiles/real.yaml, so that what was validated in simulation is what runs. On the real robot,
 the file's SHA-256 must be the profile's.
 
-What runs, in three threads:
+What runs, in three threads and two processes:
 - **Commands, at 200 Hz**: reads rt/lowstate, updates the leg odometry, and sends rt/lowcmd from
   the safety state machine. The policy steps every fourth tick, at its 50 Hz.
 - **SLAM**, at each LiDAR scan: registers it at the odometry's pose when it arrived.
 - **DDS**'s own, receiving messages.
+- **The guardian** (robot/guardian.py), a separate process started before the first motor command.
+  At every tick, this program tells it which mode it is in. When this program ends, whether it
+  returns, raises, is killed or hangs, the guardian takes over the motors and lies the robot down:
+  with no command, the real Go2 falls. Every exit goes through it.
 
 The policy's pose is SLAM's at the last scan, moved on by the odometry since. Its height scan comes
 from its own elevation map of the LiDAR, as in simulation (control/walkers.MapScanWalker). There is
@@ -45,7 +49,6 @@ from romulus.config import REPO_ROOT, Limits, Profile, load_profile
 from romulus.control.policy import MjlabPolicy
 from romulus.control.teleop import (
     BatterySettings,
-    MotorTargets,
     Reading,
     Remote,
     TeleopController,
@@ -57,12 +60,17 @@ from romulus.geometry import scan_offsets
 from romulus.interfaces import Pose3D, RobotState
 from romulus.mapping.leg_odometry import LegOdometry
 from romulus.mapping.slam import ScanMatchingSlam, _predict
+from romulus.robot.guardian import GuardianLink, LowCommands
 
 NUM_MOTORS = 12
 COMMAND_RATE_HZ = 200
 STATE_TIMEOUT_S = 10.0
 FIRST_SCAN_TIMEOUT_S = 10.0
 EXIT_DAMPING_S = 2.0
+"""Without the guardian: damping this long after lying down, before the program ends."""
+EXIT_LIE_DOWN_S = 5.0
+GUARDIAN_WAIT_S = 6.0
+"""Long enough for the guardian to lie the robot down from walking, and to show its messages."""
 STATUS_EVERY_S = 1.0
 
 LIDAR_SILENT_S = 0.5
@@ -75,10 +83,6 @@ BODY_HEIGHT_RANGE_M = (0.15, 0.45)
 """The map's ground under the body, below the base. Standing, it is about 0.3 m: outside this,
 the LiDAR's frame or the pose is wrong, and the scan would mislead the policy."""
 UNDER_BODY_M = (0.2, 0.1)
-
-# unitree_sdk2_python example/go2/low_level/unitree_legged_const.py
-_POS_STOP, _VEL_STOP = 2.146e9, 16000.0
-_PMSM_MODE = 0x01
 
 
 def file_sha256(path: Path) -> str:
@@ -373,38 +377,6 @@ def _release_sport_mode() -> bool:
     return False
 
 
-class _Commands:
-    """Publishes rt/lowcmd, with its CRC."""
-
-    def __init__(self) -> None:
-        from unitree_sdk2py.core.channel import ChannelPublisher
-        from unitree_sdk2py.idl.default import unitree_go_msg_dds__LowCmd_
-        from unitree_sdk2py.idl.unitree_go.msg.dds_ import LowCmd_
-        from unitree_sdk2py.utils.crc import CRC
-
-        self._crc = CRC()
-        self._publisher = ChannelPublisher("rt/lowcmd", LowCmd_)
-        self._publisher.Init()
-        message = unitree_go_msg_dds__LowCmd_()
-        message.head[0], message.head[1] = 0xFE, 0xEF
-        message.level_flag, message.gpio = 0xFF, 0
-        for motor in message.motor_cmd:
-            motor.mode = _PMSM_MODE
-            motor.q, motor.dq = _POS_STOP, _VEL_STOP
-            motor.kp = motor.kd = motor.tau = 0.0
-        self._message = message
-
-    def send(self, targets: MotorTargets) -> None:
-        for index in range(NUM_MOTORS):
-            motor = self._message.motor_cmd[index]
-            motor.mode = _PMSM_MODE
-            motor.q = float(targets.q[index])
-            motor.dq = motor.tau = 0.0
-            motor.kp, motor.kd = float(targets.kp[index]), float(targets.kd[index])
-        self._message.crc = self._crc.Crc(self._message)
-        self._publisher.Write(self._message)
-
-
 def _remote_from_state(message) -> Remote:
     return parse_remote(message.wireless_remote) if message is not None else Remote()
 
@@ -469,9 +441,11 @@ def run(
     on_tick: Callable[[TeleopController, Reading | None], None] | None = None,
     log_path: Path | None = None,
     ask: bool = True,
+    guardian: bool = True,
 ) -> int:
     """Run until Ctrl-C or `stop`. `remote_source` and `on_tick` are for scripted checks in
-    simulation (simulation/mujoco/teleop_check.py)."""
+    simulation (simulation/mujoco/teleop_check.py). `guardian=False` is for simulation only, to
+    measure what happens without it (simulation/mujoco/crash_check.py)."""
     from unitree_sdk2py.core.channel import ChannelFactoryInitialize
 
     real = profile.name == "real"
@@ -528,11 +502,23 @@ def run(
         hold_reason=perception.hold_reason,
         battery=BatterySettings() if real else None,
     )
-    commands = _Commands()
+    if not guardian and real:
+        raise SystemExit("The guardian can only be left out in simulation")
+    link = None
+    try:
+        if guardian:
+            link = GuardianLink(profile.domain_id, profile.interface, walker.stand)
+    except RuntimeError as error:
+        print(error, file=sys.stderr)
+        perception.stop()
+        return 1
+    if link is not None:
+        print("Guardian started: if this program stops, it lies the robot down.")
+    commands = LowCommands()
     log = _Log()
     print(
         "\nReady, in PASSIVE (damping). L2+Up: stand up. R2+A: walk, steering with L1 held.\n"
-        "L2+Down: lie down. L2+B: damping, at any time. Ctrl-C: damping, then exit.\n"
+        "L2+Down: lie down. L2+B: damping, at any time. Ctrl-C: lie down, then exit.\n"
     )
 
     def interrupt(_signal, _frame) -> None:
@@ -553,7 +539,12 @@ def run(
             if tick % steps_per_policy == 0:
                 perception.refresh()
             targets = controller.update(now, reading, remote_source(message))
-            commands.send(targets)
+            commands.send(targets.q, targets.kp, targets.kd)
+            if link is not None:
+                link.report(controller.mode.value)
+                if not link.alive():
+                    print("The guardian stopped: lying down, then the program ends.", flush=True)
+                    break
             if controller.has_stood:
                 perception.begin()
             if tick % steps_per_policy == 0:
@@ -577,20 +568,39 @@ def run(
     except KeyboardInterrupt:
         pass
     finally:
-        # Whatever ended the loop, the robot sinks slowly rather than keep the last command.
-        controller.damp(time.monotonic(), "exit")
-        print("Damping, then exit.")
-        end = time.monotonic() + EXIT_DAMPING_S
-        while time.monotonic() < end:
-            message, received_at = state.latest()
-            reading = _reading(message, received_at, time.monotonic(), real)
-            commands.send(controller.update(time.monotonic(), reading, Remote()))
-            time.sleep(period)
+        # Whatever ended the loop, the robot must not keep the last command, nor lose all commands.
+        if link is not None and link.alive():
+            link.hand_over()  # this program sends nothing to the motors from here
+            print("Handed over to the guardian, which lies the robot down.", flush=True)
+        else:
+            _lie_down_here(controller, state, commands, real)
         perception.stop()
         signal.signal(signal.SIGTERM, previous_sigterm)
         if log_path is not None:
             log.save(log_path)
+        if link is not None:
+            link.wait(GUARDIAN_WAIT_S)
     return 0
+
+
+def _lie_down_here(controller, state, commands, real) -> None:
+    """With no guardian to hand over to: lie down from this program, then damp, then end."""
+    period = 1.0 / COMMAND_RATE_HZ
+    controller.lie_down(time.monotonic(), "exit")
+    print("Lying down, then damping, then exit.", flush=True)
+    end_lying = time.monotonic() + EXIT_LIE_DOWN_S
+    damping_from = None
+    while True:
+        now = time.monotonic()
+        if damping_from is None and (controller.mode.value == "PASSIVE" or now > end_lying):
+            controller.damp(now, "exit")
+            damping_from = now
+        if damping_from is not None and now - damping_from > EXIT_DAMPING_S:
+            return
+        message, received_at = state.latest()
+        targets = controller.update(now, _reading(message, received_at, now, real), Remote())
+        commands.send(targets.q, targets.kp, targets.kd)
+        time.sleep(period)
 
 
 def _status(controller, reading, perception, worst_late) -> None:

@@ -41,7 +41,7 @@ Unitree's sport mode is on, it asks before switching it off: the robot lies down
 | **Hold L1** + right stick | Turn |
 | Release L1 | Stand in place (dead man's switch) |
 | L2 + Down | Lie down, then damping |
-| Ctrl-C on the laptop | Damping for 2 s, then the program ends |
+| Ctrl-C on the laptop | The robot lies down, then the program ends |
 
 For combos, hold the first button and press the second. The program starts in damping and never
 moves on its own. Top speeds are 0.3 m/s forward, 0.2 m/s sideways and 0.4 rad/s turning
@@ -49,11 +49,18 @@ moves on its own. Top speeds are 0.3 m/s forward, 0.2 m/s sideways and 0.4 rad/s
 
 ## What the program does for safety
 
-- **Damping on any fault:**
+- **If the program stops, the robot lies down.** A second process, the guardian, starts with the
+  program and watches it. Ctrl-C and closing the terminal don't reach it. If the program crashes,
+  is killed, hangs or ends, the guardian takes over the motors and lies the robot down: back to
+  the standing pose if it was walking, then legs folded under the body, then damping. In
+  Unitree's simulator, crashing the program while walking made the robot fall at 1.5 m/s without
+  the guardian. With it, the robot lay down at under 0.2 m/s. If the guardian itself stops, the
+  program lies the robot down and ends.
+- **Lying down on a fault:**
   - no message from the robot for 0.1 s;
-  - the body tilted more than 57°;
   - a joint faster than its limit;
   - a policy output that isn't valid.
+- **Damping at once** with L2 + B, or when the body tilts more than 57°: it is already falling.
 - **Standing in place when it can't see the ground:** it holds the robot in place, and won't
   start walking, while any of these holds. The terminal says which.
   - the LiDAR has been silent for 0.5 s;
@@ -67,12 +74,13 @@ moves on its own. Top speeds are 0.3 m/s forward, 0.2 m/s sideways and 0.4 rad/s
 
 ### What it can't do
 
-- **If this program stops, the remote does nothing.** The laptop reads the remote, so a crash, a
-  frozen laptop or a pulled Ethernet cable leaves the motors on their last command. Someone must be
-  ready to hold the robot or cut its power, and the cable must not be pulled or tripped on.
+- **If the laptop stops, the robot falls.** A frozen or sleeping laptop, a flat laptop battery or
+  a pulled Ethernet cable leave the robot with no command, and nothing can lie it down. Someone
+  must be ready to hold the robot or cut its power. The cable must not be pulled or tripped on,
+  and the laptop must be plugged in, with sleep off.
 - **It has never run on a real Go2.** It was tested in Unitree's simulator, `unitree_mujoco`: stand
-  up, walk, turn, lie down, the LiDAR cut while walking, a second program refused. Expect the real
-  robot to do worse.
+  up, walk, turn, lie down, the LiDAR cut while walking, a second program refused, and the program
+  killed, hung, failing or stopped with Ctrl-C while walking. Expect the real robot to do worse.
 
 ## First time on a robot
 
@@ -85,7 +93,8 @@ moves on its own. Top speeds are 0.3 m/s forward, 0.2 m/s sideways and 0.4 rad/s
 
    Switch the remote off and see what it reads.
 2. **Robot on its harness or gantry, feet just off the ground:** `./run.sh`. Use L2 + Up, then
-   L2 + B, several times. Then R2 + A, with the sticks still, then L2 + B.
+   L2 + B, several times. Then R2 + A, with the sticks still, then L2 + B. Then L2 + Up, and
+   Ctrl-C: the guardian should lie the robot down.
 3. **Feet on the ground:** L2 + Up. Once it stands, "under" in the status line should read about
    0.28 m. R2 + A, then hold L1 and walk a little. Release L1, then L2 + Down.
 4. Only then go further or faster.
@@ -94,7 +103,8 @@ Things only the real robot can tell, to check in step 1 and report back:
 
 - the LiDAR topic's frame;
 - whether the LiDAR keeps publishing with sport mode off;
-- what the motors do when commands stop.
+- whether the guardian's lie-down is gentle on the real robot: try it first on the harness, by
+  pressing Ctrl-C while the robot stands.
 
 ## Files
 
@@ -102,6 +112,7 @@ Things only the real robot can tell, to check in step 1 and report back:
 - `config/profiles/real.yaml`: speed limits, and the policy file and its SHA-256.
 - `policy/`: the walking policy (ONNX).
 - `src/romulus/robot/teleop.py`: the program.
+- `src/romulus/robot/guardian.py`: the guardian, which lies the robot down when the program stops.
 - `src/romulus/control/teleop.py`: the remote and the safety rules.
 - `src/romulus/mapping/`: odometry, SLAM and height map.
 - `tests/`: `./run.sh --test`.
@@ -111,9 +122,10 @@ Things only the real robot can tell, to check in step 1 and report back:
 
 - [ ] A mentor is present and knows what the test will do.
 - [ ] One person holds the remote, with no other job, and knows L2 + B.
-- [ ] Someone is ready to hold the robot or cut its power if the laptop's program stops: the
-      remote then does nothing.
+- [ ] Someone is ready to hold the robot or cut its power if the laptop stops: then nothing
+      lies the robot down.
 - [ ] Area clear of people. The Ethernet cable can't be pulled or tripped on.
+- [ ] The laptop is plugged in, and won't sleep.
 - [ ] Robot on its harness or gantry for the first runs.
 - [ ] `./run.sh --check` done, and every remote button checked in it.
 - [ ] Battery above 20%.

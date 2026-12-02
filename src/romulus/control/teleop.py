@@ -11,9 +11,12 @@ those of Unitree's Go2 deployment for mjlab policies (unitree_rl_mjlab/deploy/ro
 - WALK: the policy. L2 + Up: stand stiff. L2 + Down: lie down.
 - LIE_DOWN: stiff, to the folded pose, then PASSIVE. L2 + Up: stand up.
 
-L2 + B goes to PASSIVE from any mode, at once, for as long as both are held. Any fault does too:
-lost robot state, the body tilted past MAX_TILT_RAD, a joint faster than its limit, a policy output
-that isn't a number. The program starts in PASSIVE and never leaves it by itself.
+L2 + B goes to PASSIVE from any mode, at once, for as long as both are held, and so does the body
+tilting past MAX_TILT_RAD: the robot is falling, and stiff legs would only make it worse. Any other
+fault lies the robot down (control/lie_down.py), as damping alone drops it on its belly: lost robot
+state (then blind, from the last joint angles), a joint faster than its limit, a policy that fails
+or outputs something that isn't 12 numbers, a flat battery. The program starts in PASSIVE and never
+leaves it by itself. If the program itself stops, robot/guardian.py lies the robot down.
 
 While walking, the sticks command the velocity only while L1 is held (a dead man's switch): left
 stick forward and sideways, right stick turning. Released, or the remote silent, the command is zero
@@ -33,6 +36,15 @@ from enum import Enum
 import numpy as np
 
 from romulus.config import Limits
+from romulus.control.lie_down import (
+    DAMPING_KD,
+    FOLDED,
+    LIE_DOWN_SETTLE_S,
+    STAND_KD,
+    STAND_KP,
+    Trajectory,
+    lie_down,
+)
 from romulus.control.policy import gravity_in_body
 from romulus.interfaces import VelocityCommand
 
@@ -48,19 +60,10 @@ JOINT_MAX_SPEED = np.array([30.1, 30.1, 15.7] * 4)
 TARGET_MARGIN_RAD = 0.05
 """Targets stay this far inside the joint limits."""
 
-# Unitree's values for the Go2 (unitree_rl_mjlab/deploy/robots/go2/config/config.yaml).
-DAMPING_KD = 3.0
-STAND_KP = np.array([60.0, 80.0, 80.0] * 4)
-STAND_KD = np.array([5.0, 4.0, 4.0] * 4)
-FOLDED = np.array([0.0, 1.36, -2.65] * 4)
-"""Lying on its belly, legs folded under: where standing up starts and lying down ends."""
-
 STAND_UP_S = (1.0, 2.5)
 """From the current pose to FOLDED, then to the policy's standing pose."""
 RESTAND_S = 1.5
 """From walking or lying down, straight to the standing pose."""
-LIE_DOWN_S = 2.0
-LIE_DOWN_SETTLE_S = 0.5
 
 MAX_STATE_AGE_S = 0.1
 MAX_TILT_RAD = 1.0
@@ -173,29 +176,6 @@ def stick_command(remote: Remote, limits: Limits) -> VelocityCommand:
 
 
 @dataclass
-class _Trajectory:
-    """Joint targets interpolated linearly between (time, pose) keyframes."""
-
-    times: list[float]
-    poses: list[np.ndarray]
-
-    @property
-    def duration(self) -> float:
-        return self.times[-1]
-
-    def at(self, t: float) -> np.ndarray:
-        if t >= self.times[-1]:
-            return self.poses[-1].copy()
-        for index in range(1, len(self.times)):
-            t0, t1 = self.times[index - 1], self.times[index]
-            q0, q1 = self.poses[index - 1], self.poses[index]
-            if t <= t1:
-                share = (t - t0) / (t1 - t0) if t1 > t0 else 1.0
-                return q0 + (q1 - q0) * share
-        return self.poses[-1].copy()
-
-
-@dataclass
 class TeleopController:
     """Call update() at a steady rate, faster than the walker's, and send what it returns.
 
@@ -222,7 +202,7 @@ class TeleopController:
         """Whether the robot has finished standing up once: from then on, the perception is
         upright and on the ground."""
         self._entered_at = 0.0
-        self._trajectory: _Trajectory | None = None
+        self._trajectory: Trajectory | None = None
         self._last_q = np.array(self.walker.stand, dtype=np.float64)
         self._targets = self._last_q.copy()
         self._previous_buttons: frozenset[str] = frozenset()
@@ -253,9 +233,9 @@ class TeleopController:
         start = np.asarray(reading.q, dtype=np.float64)
         if self.mode is Mode.PASSIVE:
             first, second = STAND_UP_S
-            self._trajectory = _Trajectory([0.0, first, second], [start, FOLDED, stand])
+            self._trajectory = Trajectory([0.0, first, second], [start, FOLDED, stand])
         else:
-            self._trajectory = _Trajectory([0.0, RESTAND_S], [start, stand])
+            self._trajectory = Trajectory([0.0, RESTAND_S], [start, stand])
         self._enter(Mode.STAND, now, "stand up")
 
     def _walk(self, now: float) -> None:
@@ -270,19 +250,30 @@ class TeleopController:
         self._next_step_at = now
         self._enter(Mode.WALK, now, "walk")
 
-    def _lie_down(self, now: float, reading: Reading) -> None:
-        start = np.asarray(reading.q, dtype=np.float64)
-        self._trajectory = _Trajectory([0.0, LIE_DOWN_S], [start, FOLDED])
-        self._enter(Mode.LIE_DOWN, now, "lie down")
+    def lie_down(self, now: float, why: str) -> None:
+        """Fold the legs under the body, stiff, then damp. From the last joint angles read."""
+        if self.mode not in (Mode.STAND, Mode.WALK):
+            return
+        stand = self.walker.stand if self.mode is Mode.WALK else None
+        self._trajectory = lie_down(self._last_q, stand)
+        self._enter(Mode.LIE_DOWN, now, why)
+
+    def _fault(self, now: float, why: str) -> None:
+        """Lie down if up, else damp."""
+        if self.mode in (Mode.STAND, Mode.WALK):
+            self.lie_down(now, f"FAULT: {why}")
+        elif self.mode is not Mode.LIE_DOWN:
+            self.damp(now, f"FAULT: {why}")
 
     # The loop
 
     def update(self, now: float, reading: Reading | None, remote: Remote) -> MotorTargets:
         """Joint targets and gains for now, on the time.monotonic() clock."""
         if reading is None or reading.age_s > MAX_STATE_AGE_S:
+            # Blind: lie down from the last joint angles read, on time alone.
             age = "none" if reading is None else f"{reading.age_s:.2f} s old"
-            self.damp(now, f"FAULT: no fresh robot state ({age})")
-            return self._damping()
+            self._fault(now, f"no fresh robot state ({age})")
+            return self._trajectory_step(now)
         self._last_q = np.asarray(reading.q, dtype=np.float64)
 
         pressed = remote.buttons - self._previous_buttons
@@ -295,16 +286,20 @@ class TeleopController:
             if "Up" in pressed and self.mode is not Mode.STAND:
                 self._stand(now, reading)
             elif "Down" in pressed and self.mode in (Mode.STAND, Mode.WALK):
-                self._lie_down(now, reading)
+                self.lie_down(now, "lie down")
         if remote.held("R2") and "A" in pressed:
             self._walk(now)
 
-        if self.mode is Mode.PASSIVE:
-            return self._damping()
         if self.mode is Mode.WALK:
             return self._walk_step(now, reading, remote)
+        return self._trajectory_step(now)
+
+    def _trajectory_step(self, now: float) -> MotorTargets:
+        """Damping, or the stiff trajectory of standing up or lying down."""
+        if self.mode is Mode.PASSIVE:
+            return self._damping()
         elapsed = now - self._entered_at
-        if self.mode is Mode.LIE_DOWN and elapsed >= LIE_DOWN_S + LIE_DOWN_SETTLE_S:
+        if self.mode is Mode.LIE_DOWN and elapsed >= self._trajectory.duration + LIE_DOWN_SETTLE_S:
             self.damp(now, "lying down")
             return self._damping()
         if self.mode is Mode.STAND and elapsed >= self._trajectory.duration:
@@ -324,12 +319,11 @@ class TeleopController:
             too_fast = np.flatnonzero(speed > JOINT_MAX_SPEED)
             if too_fast.size:
                 joint = int(too_fast[0])
-                self.damp(now, f"FAULT: motor {joint} at {speed[joint]:.1f} rad/s")
+                self._fault(now, f"motor {joint} at {speed[joint]:.1f} rad/s")
                 return
             if self.battery and reading.battery_pct is not None:
                 if reading.battery_pct < self.battery.lie_down_below_pct:
-                    self.events.append(f"Battery at {reading.battery_pct:.0f}%")
-                    self._lie_down(now, reading)
+                    self.lie_down(now, f"battery at {reading.battery_pct:.0f}%")
 
     def _walk_step(self, now: float, reading: Reading, remote: Remote) -> MotorTargets:
         if now >= self._next_step_at:
@@ -351,12 +345,12 @@ class TeleopController:
                     ),
                     dtype=np.float64,
                 )
-            except Exception as error:  # noqa: BLE001 (any failure of the policy must damp)
-                self.damp(now, f"FAULT: the walker failed: {error!r}")
-                return self._damping()
+            except Exception as error:  # noqa: BLE001 (any failure of the policy lies down)
+                self._fault(now, f"the walker failed: {error!r}")
+                return self._trajectory_step(now)
             if targets.shape != (NUM_MOTORS,) or not np.all(np.isfinite(targets)):
-                self.damp(now, "FAULT: the policy's output isn't 12 numbers")
-                return self._damping()
+                self._fault(now, "the policy's output isn't 12 numbers")
+                return self._trajectory_step(now)
             self._targets = targets
         kp = np.asarray(self.walker.kp, dtype=np.float64)
         kd = np.asarray(self.walker.kd, dtype=np.float64)
